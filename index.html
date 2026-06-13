@@ -1,0 +1,1244 @@
+<!DOCTYPE html>
+<html lang="nl">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1.0"/>
+<title>BetTracker</title>
+<script src="https://unpkg.com/react@18/umd/react.production.min.js" crossorigin="anonymous"></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin="anonymous"></script>
+<script src="https://unpkg.com/prop-types@15/prop-types.min.js" crossorigin="anonymous"></script>
+<script src="https://unpkg.com/recharts@2.12.7/umd/Recharts.js" crossorigin="anonymous"></script>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:-apple-system,BlinkMacSystemFont,'Inter','Segoe UI',sans-serif;background:#080810;color:#e2e2e8;font-size:14px;line-height:1.5}
+input,select,textarea{background:#12121a;border:1px solid #252535;border-radius:8px;color:#e2e2e8;font-size:13px;padding:7px 11px;width:100%;outline:none;font-family:inherit;transition:border-color .15s}
+input:focus,select:focus,textarea:focus{border-color:#6366f1;box-shadow:0 0 0 3px #6366f115}
+select option{background:#12121a}
+button{cursor:pointer;font-family:inherit;transition:all .15s}
+::-webkit-scrollbar{width:5px;height:5px}
+::-webkit-scrollbar-track{background:transparent}
+::-webkit-scrollbar-thumb{background:#252535;border-radius:3px}
+.fade-in{animation:fadeIn .2s ease}
+@keyframes fadeIn{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:translateY(0)}}
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script>
+const {useState,useEffect,useMemo,useCallback,useRef,Fragment} = React;
+const {LineChart,Line,BarChart,Bar,XAxis,YAxis,CartesianGrid,Tooltip,ResponsiveContainer,Cell,AreaChart,Area,Legend} = Recharts;
+
+// ─── Constants ────────────────────────────────────────────────────────────────
+const SPORTS=["Voetbal","Tennis","Darts","Basketbal","Wielrennen","Formule 1","Honkbal","Overig"];
+const TWO_TEAM_SPORTS=["Voetbal","Tennis","Darts","Basketbal","Honkbal"];
+const DEFAULT_BOOKMAKERS=["Bet365","Unibet","BetMGM","888Sport","William Hill","Betway","Toto","Ladbrokes","Overig"];
+const MARKETS=["Uitslag","Over/Onder","Beide scoren","Handicap","Eerste doelpuntenmaker","Eindstand","Punten","Sets","Overig"];
+const BET_REASONS=["Eigen analyse","Tip van vriend","Social media","Value bet","Gratis weddenschap promotie","Gevoel","Overig"];
+const STATUS_CLR={Open:"#6366f1",Gewonnen:"#22c55e",Verloren:"#ef4444",Void:"#71717a","Cash Out":"#f59e0b"};
+const ODDS_RANGES=[{label:"1.00–1.50",min:1,max:1.5},{label:"1.51–2.00",min:1.51,max:2},{label:"2.01–3.00",min:2.01,max:3},{label:"3.01–5.00",min:3.01,max:5},{label:"5.00+",min:5,max:Infinity}];
+const MONTH_NL=["jan","feb","mrt","apr","mei","jun","jul","aug","sep","okt","nov","dec"];
+
+// ─── Helpers ──────────────────────────────────────────────────────────────────
+function gid(){return Date.now().toString(36)+Math.random().toString(36).slice(2)}
+function fmt(n){return(Math.round((+n||0)*100)/100).toFixed(2)}
+function fmtC(n){return"€"+fmt(Math.abs(n))}
+function fmtP(n){return fmt(n)+"%"}
+function sgn(n,v){return(n>=0?"+":"-")+v}
+
+function calcPayout(bet){
+  if(bet.status==="Verloren"||bet.status==="Void"||bet.status==="Open")return 0;
+  if(bet.status==="Cash Out")return parseFloat(bet.cashOutAmount||0);
+  const s=parseFloat(bet.stake||0),o=parseFloat(bet.totalOdds||1);
+  return bet.stakeType==="Gratis Weddenschap"?(o-1)*s:s*o;
+}
+function calcProfit(bet){
+  if(bet.status==="Open"||bet.status==="Void")return 0;
+  const s=bet.stakeType==="Gratis Weddenschap"?0:parseFloat(bet.stake||0);
+  return calcPayout(bet)-s;
+}
+function calcCombinedOdds(sels){return sels.reduce((a,s)=>a*(parseFloat(s.odds)||1),1)}
+function defaultSel(){return{id:gid(),sport:"Voetbal",competition:"",event:"",team1:"",team2:"",market:"Uitslag",odds:""}}
+
+function streak(bets){
+  const s=[...bets].filter(b=>b.status==="Gewonnen"||b.status==="Verloren").sort((a,b)=>a.date.localeCompare(b.date));
+  let maxW=0,maxL=0,cw=0,cl=0;
+  s.forEach(b=>{if(b.status==="Gewonnen"){cw++;cl=0;maxW=Math.max(maxW,cw)}else{cl++;cw=0;maxL=Math.max(maxL,cl)}});
+  return{maxW,maxL};
+}
+
+// ─── Storage ──────────────────────────────────────────────────────────────────
+function useBets(){
+  const [bets,setBets]=useState(()=>{try{return JSON.parse(localStorage.getItem("bt_bets")||"[]")}catch{return[]}});
+  const save=useCallback(u=>{setBets(u);localStorage.setItem("bt_bets",JSON.stringify(u))},[]);
+  const addBet=useCallback(b=>save([{...b,id:gid()},...bets]),[bets,save]);
+  const updateBet=useCallback((id,ch)=>save(bets.map(b=>b.id===id?{...b,...ch}:b)),[bets,save]);
+  const deleteBet=useCallback(id=>save(bets.filter(b=>b.id!==id)),[bets,save]);
+  const importBets=useCallback(imported=>save(imported),[save]);
+  return{bets,addBet,updateBet,deleteBet,importBets,rawSave:save};
+}
+
+function useBankroll(){
+  const [br,setBr]=useState(()=>{try{return JSON.parse(localStorage.getItem("bt_bankroll")||JSON.stringify({starting:0,transactions:[]}))}catch{return{starting:0,transactions:[]}}});
+  const save=b=>{setBr(b);localStorage.setItem("bt_bankroll",JSON.stringify(b))};
+  const setStarting=v=>save({...br,starting:parseFloat(v)||0});
+  const addTx=tx=>save({...br,transactions:[...br.transactions,{id:gid(),date:new Date().toISOString().split("T")[0],...tx}]});
+  const deleteTx=id=>save({...br,transactions:br.transactions.filter(t=>t.id!==id)});
+  return{br,setStarting,addTx,deleteTx,saveRaw:save};
+}
+
+function useBookmakers(){
+  const [custom,setCustom]=useState(()=>{try{return JSON.parse(localStorage.getItem("bt_bookmakers")||"[]")}catch{return[]}});
+  const save=b=>{setCustom(b);localStorage.setItem("bt_bookmakers",JSON.stringify(b))};
+  const add=name=>{if(name&&!custom.includes(name))save([...custom,name])};
+  const remove=name=>save(custom.filter(b=>b!==name));
+  const all=[...DEFAULT_BOOKMAKERS.filter(b=>b!=="Overig"),...custom,"Overig"];
+  return{custom,all,add,remove};
+}
+
+function useKnownNames(){
+  const [data,setData]=useState(()=>{try{return JSON.parse(localStorage.getItem("bt_known")||"{}")}catch{return{}}});
+  const ref=useRef(data);
+  const save=d=>{ref.current=d;setData(d);localStorage.setItem("bt_known",JSON.stringify(d))};
+  const addTeam=(sport,name)=>{
+    name=(name||"").trim();if(!name)return;
+    const cur=ref.current;
+    const teams={...(cur.teams||{})};
+    const list=teams[sport]||[];
+    if(!list.includes(name)){teams[sport]=[name,...list];save({...cur,teams})}
+  };
+  const addCompetition=(sport,name)=>{
+    name=(name||"").trim();if(!name)return;
+    const cur=ref.current;
+    const comps={...(cur.competitions||{})};
+    const list=comps[sport]||[];
+    if(!list.includes(name)){comps[sport]=[name,...list];save({...cur,competitions:comps})}
+  };
+  const teamsFor=sport=>(data.teams||{})[sport]||[];
+  const competitionsFor=sport=>(data.competitions||{})[sport]||[];
+  return{addTeam,addCompetition,teamsFor,competitionsFor};
+}
+
+// ─── UI Primitives ────────────────────────────────────────────────────────────
+const C={
+  bg:"#080810",bg1:"#0e0e1a",bg2:"#12121f",bg3:"#16162a",
+  border:"#1e1e30",border2:"#252540",
+  text:"#e2e2e8",text2:"#9090a8",text3:"#60607a",
+  accent:"#6366f1",accentDim:"#6366f122",
+  green:"#22c55e",red:"#ef4444",yellow:"#f59e0b",purple:"#8b5cf6",cyan:"#06b6d4"
+};
+
+function Badge({children,color=C.accent}){
+  return React.createElement("span",{style:{background:color+"28",color,fontSize:11,padding:"2px 8px",borderRadius:20,fontWeight:600,whiteSpace:"nowrap",letterSpacing:"0.02em"}},children);
+}
+
+function Btn({children,variant="default",small,icon,full,style:s,...p}){
+  const base={display:"inline-flex",alignItems:"center",justifyContent:"center",gap:6,border:"none",borderRadius:9,fontWeight:500,fontSize:small?12:13,padding:small?"4px 11px":"8px 16px",cursor:"pointer",letterSpacing:"0.01em",width:full?"100%":undefined};
+  const vs={
+    default:{background:C.bg3,color:C.text2,border:"1px solid "+C.border2},
+    primary:{background:"linear-gradient(135deg,#6366f1,#8b5cf6)",color:"#fff",boxShadow:"0 2px 12px #6366f140"},
+    success:{background:C.green+"22",color:C.green,border:"1px solid "+C.green+"40"},
+    danger:{background:C.red+"22",color:C.red,border:"1px solid "+C.red+"40"},
+    warning:{background:C.yellow+"22",color:C.yellow,border:"1px solid "+C.yellow+"40"},
+    ghost:{background:"transparent",color:C.text3,border:"1px solid transparent"},
+    subtle:{background:C.bg2,color:C.text2,border:"1px solid "+C.border},
+  };
+  return React.createElement("button",{...p,style:{...base,...(vs[variant]||vs.default),...s}},icon&&React.createElement("span",null,icon),children);
+}
+
+function Inp({label,hint,style:s,...p}){
+  return React.createElement("div",{style:{marginBottom:12}},
+    label&&React.createElement("label",{style:{fontSize:12,color:C.text2,display:"block",marginBottom:4,fontWeight:500}},label),
+    React.createElement("input",{...p,style:{background:C.bg2,border:"1px solid "+C.border2,borderRadius:8,color:C.text,fontSize:13,padding:"8px 11px",width:"100%",outline:"none",...s}}),
+    hint&&React.createElement("p",{style:{fontSize:11,color:C.text3,marginTop:3}},hint)
+  );
+}
+
+function SelEl({label,children,style:s,...p}){
+  return React.createElement("div",{style:{marginBottom:12}},
+    label&&React.createElement("label",{style:{fontSize:12,color:C.text2,display:"block",marginBottom:4,fontWeight:500}},label),
+    React.createElement("select",{...p,style:{background:C.bg2,border:"1px solid "+C.border2,borderRadius:8,color:C.text,fontSize:13,padding:"8px 11px",width:"100%",outline:"none",...s}},children)
+  );
+}
+
+function Card({children,style:s,glow}){
+  return React.createElement("div",{style:{background:C.bg1,borderRadius:14,border:"1px solid "+C.border,padding:"1.25rem",boxShadow:glow?"0 0 30px #6366f110":undefined,...s}},children);
+}
+
+function Divider(){return React.createElement("div",{style:{height:1,background:C.border,margin:"12px 0"}})}
+
+function KPICard({label,value,sub,color=C.text,icon,trend}){
+  return React.createElement(Card,{style:{padding:"1.1rem 1.3rem",position:"relative",overflow:"hidden"}},
+    React.createElement("div",{style:{position:"absolute",top:0,right:0,width:60,height:60,background:color+"08",borderRadius:"0 14px 0 60px"}}),
+    React.createElement("div",{style:{fontSize:11,color:C.text3,marginBottom:8,display:"flex",alignItems:"center",gap:5,textTransform:"uppercase",letterSpacing:"0.06em",fontWeight:600}},icon,label),
+    React.createElement("div",{style:{fontSize:24,fontWeight:700,color,letterSpacing:"-0.8px",lineHeight:1.1}},value),
+    sub&&React.createElement("div",{style:{fontSize:11,color:C.text3,marginTop:5}},sub)
+  );
+}
+
+function Modal({title,children,onClose,wide}){
+  return React.createElement("div",{
+    style:{position:"fixed",inset:0,background:"rgba(0,0,0,.75)",zIndex:9999,display:"flex",alignItems:"center",justifyContent:"center",padding:16,backdropFilter:"blur(4px)"},
+    onClick:e=>e.target===e.currentTarget&&onClose()
+  },
+    React.createElement("div",{className:"fade-in",style:{background:C.bg1,borderRadius:18,border:"1px solid "+C.border2,width:"100%",maxWidth:wide?680:540,maxHeight:"90vh",overflowY:"auto",boxShadow:"0 24px 80px rgba(0,0,0,.6)"}},
+      React.createElement("div",{style:{display:"flex",alignItems:"center",justifyContent:"space-between",padding:"1.1rem 1.5rem",borderBottom:"1px solid "+C.border}},
+        React.createElement("span",{style:{fontSize:15,fontWeight:700,letterSpacing:"-0.2px"}},title),
+        React.createElement("button",{onClick:onClose,style:{background:"none",border:"none",color:C.text3,fontSize:18,cursor:"pointer",padding:4,borderRadius:6,display:"flex",alignItems:"center",justifyContent:"center",width:28,height:28}},"✕")
+      ),
+      React.createElement("div",{style:{padding:"1.25rem 1.5rem"}},children)
+    )
+  );
+}
+
+function Empty({text,sub}){
+  return React.createElement("div",{style:{padding:"3rem",textAlign:"center",color:C.text3}},
+    React.createElement("div",{style:{fontSize:28,marginBottom:10,opacity:.2}},"◎"),
+    React.createElement("p",{style:{margin:0,fontSize:14,color:C.text2}},text),
+    sub&&React.createElement("p",{style:{margin:"4px 0 0",fontSize:12}},sub)
+  );
+}
+function EmptyChart({text}){
+  return React.createElement("div",{style:{height:180,display:"flex",alignItems:"center",justifyContent:"center",color:C.text3,fontSize:13,gap:8}},
+    React.createElement("span",{style:{opacity:.3}},"⬡"),text
+  );
+}
+
+const TT={contentStyle:{background:C.bg2,border:"1px solid "+C.border2,borderRadius:10,fontSize:12,boxShadow:"0 8px 24px rgba(0,0,0,.4)"},labelStyle:{color:C.text3,marginBottom:4},itemStyle:{color:C.text}};
+
+// ─── Add Bet Form ─────────────────────────────────────────────────────────────
+function AddBetForm({onSave,onCancel,initial,bookmakers}){
+  const known=useKnownNames();
+  const [f,setF]=useState(()=>initial?{...initial}:{
+    date:new Date().toISOString().split("T")[0],bookmaker:bookmakers[0]||"Bet365",
+    stake:"",stakeType:"Cash",betType:"Enkel",status:"Open",
+    notes:"",reason:"Eigen analyse",selections:[defaultSel()],totalOdds:"",cashOutAmount:""
+  });
+  const set=(k,v)=>setF(p=>({...p,[k]:v}));
+
+  function setSel(idx,k,v){
+    const sels=[...f.selections];
+    let sel={...sels[idx],[k]:v};
+    if(k==="sport"){
+      const wasTwo=TWO_TEAM_SPORTS.includes(sels[idx].sport);
+      const isTwo=TWO_TEAM_SPORTS.includes(v);
+      if(isTwo&&!wasTwo&&sel.event&&!sel.team1&&!sel.team2){
+        const parts=sel.event.split(/\s+vs\s+/i);
+        if(parts.length===2){sel.team1=parts[0].trim();sel.team2=parts[1].trim()}
+      }else if(!isTwo&&wasTwo&&(sel.team1||sel.team2)&&!sel.event){
+        sel.event=[sel.team1,sel.team2].filter(Boolean).join(" vs ");
+      }
+    }
+    if(k==="team1"||k==="team2"){
+      sel.event=[k==="team1"?v:sel.team1,k==="team2"?v:sel.team2].filter(Boolean).join(" vs ");
+    }
+    sels[idx]=sel;
+    const comb=f.betType==="Combinatie"?calcCombinedOdds(sels):parseFloat(sels[0]?.odds||0);
+    setF(p=>({...p,selections:sels,totalOdds:comb>0?fmt(comb):p.totalOdds}));
+  }
+  function addSel(){setF(p=>({...p,selections:[...p.selections,defaultSel()],betType:"Combinatie"}))}
+  function removeSel(i){
+    const sels=f.selections.filter((_,j)=>j!==i);
+    setF(p=>({...p,selections:sels,betType:sels.length===1?"Enkel":p.betType}));
+  }
+  const valid=f.stake&&f.totalOdds&&f.date;
+  function handleSave(){
+    f.selections.forEach(sel=>{
+      if(sel.competition)known.addCompetition(sel.sport,sel.competition);
+      if(TWO_TEAM_SPORTS.includes(sel.sport)){
+        if(sel.team1)known.addTeam(sel.sport,sel.team1);
+        if(sel.team2)known.addTeam(sel.sport,sel.team2);
+      }
+    });
+    onSave(f);
+  }
+
+  return React.createElement("div",null,
+    React.createElement("div",{style:{display:"grid",gridTemplateColumns:"1fr 1fr",gap:10}},
+      React.createElement(Inp,{label:"Datum",type:"date",value:f.date,onChange:e=>set("date",e.target.value)}),
+      React.createElement(SelEl,{label:"Bookmaker",value:f.bookmaker,onChange:e=>set("bookmaker",e.target.value)},
+        bookmakers.map(b=>React.createElement("option",{key:b},b))
+      )
+    ),
+    React.createElement("div",{style:{display:"grid",gridTemplateColumns:"1fr 1fr",gap:10}},
+      React.createElement(Inp,{label:"Inzet (€)",type:"number",placeholder:"10.00",value:f.stake,onChange:e=>set("stake",e.target.value)}),
+      React.createElement(SelEl,{label:"Type inzet",value:f.stakeType,onChange:e=>set("stakeType",e.target.value)},
+        React.createElement("option",null,"Cash"),React.createElement("option",null,"Gratis Weddenschap")
+      )
+    ),
+    React.createElement("div",{style:{display:"grid",gridTemplateColumns:"1fr 1fr",gap:10}},
+      React.createElement("div",{style:{marginBottom:12}},
+        React.createElement("label",{style:{fontSize:12,color:C.text2,display:"block",marginBottom:6,fontWeight:500}},"Type weddenschap"),
+        React.createElement("div",{style:{display:"flex",gap:6}},
+          ["Enkel","Combinatie"].map(t=>React.createElement(Btn,{key:t,variant:f.betType===t?"primary":"subtle",small:true,onClick:()=>set("betType",t)},t))
+        )
+      ),
+      React.createElement(SelEl,{label:"Reden",value:f.reason||"Eigen analyse",onChange:e=>set("reason",e.target.value)},
+        BET_REASONS.map(r=>React.createElement("option",{key:r},r))
+      )
+    ),
+    // Selections
+    React.createElement("div",{style:{border:"1px solid "+C.border,borderRadius:12,padding:12,marginBottom:12,background:C.bg2+"88"}},
+      React.createElement("div",{style:{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:10}},
+        React.createElement("span",{style:{fontSize:12,color:C.text2,fontWeight:600,textTransform:"uppercase",letterSpacing:"0.05em"}},"Selecties"),
+        React.createElement(Btn,{small:true,variant:"subtle",icon:"＋",onClick:addSel},"Selectie toevoegen")
+      ),
+      f.selections.map((sel,idx)=>React.createElement("div",{key:sel.id,style:{background:C.bg1,borderRadius:10,padding:10,marginBottom:6,border:"1px solid "+C.border}},
+        React.createElement("div",{style:{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:8}},
+          React.createElement("span",{style:{fontSize:11,color:C.text3,fontWeight:700,textTransform:"uppercase",letterSpacing:"0.06em"}},"Selectie "+(idx+1)),
+          f.selections.length>1&&React.createElement("button",{onClick:()=>removeSel(idx),style:{background:"none",border:"none",color:C.red,fontSize:13,cursor:"pointer",opacity:.7}},"✕")
+        ),
+        React.createElement("div",{style:{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8}},
+          React.createElement(SelEl,{label:"Sport",value:sel.sport,onChange:e=>setSel(idx,"sport",e.target.value),style:{marginBottom:0}},SPORTS.map(s=>React.createElement("option",{key:s},s))),
+          React.createElement(Inp,{label:"Competitie",placeholder:"Eredivisie / ATP Tour...",value:sel.competition,list:"comp-list-"+idx,onChange:e=>setSel(idx,"competition",e.target.value),style:{marginBottom:0}}),
+          React.createElement("datalist",{id:"comp-list-"+idx},known.competitionsFor(sel.sport).map(c=>React.createElement("option",{key:c,value:c}))),
+          TWO_TEAM_SPORTS.includes(sel.sport)
+            ? React.createElement(Fragment,null,
+                React.createElement(Inp,{label:"Team / Speler 1",placeholder:"Feyenoord",value:sel.team1,list:"team-list-"+idx,onChange:e=>setSel(idx,"team1",e.target.value),style:{marginBottom:0}}),
+                React.createElement(Inp,{label:"Team / Speler 2",placeholder:"Ajax",value:sel.team2,list:"team-list-"+idx,onChange:e=>setSel(idx,"team2",e.target.value),style:{marginBottom:0}}),
+                React.createElement("datalist",{id:"team-list-"+idx},known.teamsFor(sel.sport).map(t=>React.createElement("option",{key:t,value:t})))
+              )
+            : React.createElement(Inp,{label:"Wedstrijd / Evenement",placeholder:"Ajax vs PSV",value:sel.event,onChange:e=>setSel(idx,"event",e.target.value),style:{marginBottom:0}}),
+          React.createElement(SelEl,{label:"Markt",value:sel.market,onChange:e=>setSel(idx,"market",e.target.value),style:{marginBottom:0}},MARKETS.map(m=>React.createElement("option",{key:m},m))),
+          React.createElement(Inp,{label:"Quote",type:"number",placeholder:"2.10",value:sel.odds,onChange:e=>setSel(idx,"odds",e.target.value),style:{marginBottom:0}})
+        )
+      ))
+    ),
+    React.createElement("div",{style:{display:"grid",gridTemplateColumns:"1fr 1fr",gap:10}},
+      React.createElement(Inp,{label:"Totale quote",type:"number",value:f.totalOdds,onChange:e=>set("totalOdds",e.target.value)}),
+      React.createElement(SelEl,{label:"Status",value:f.status,onChange:e=>set("status",e.target.value)},
+        ["Open","Gewonnen","Verloren","Void","Cash Out"].map(s=>React.createElement("option",{key:s},s))
+      )
+    ),
+    f.status==="Cash Out"&&React.createElement(Inp,{label:"Cash out bedrag (€)",type:"number",value:f.cashOutAmount,onChange:e=>set("cashOutAmount",e.target.value)}),
+    React.createElement("div",{style:{marginBottom:12}},
+      React.createElement("label",{style:{fontSize:12,color:C.text2,display:"block",marginBottom:4,fontWeight:500}},"Notities"),
+      React.createElement("textarea",{value:f.notes,onChange:e=>set("notes",e.target.value),rows:2,style:{background:C.bg2,border:"1px solid "+C.border2,borderRadius:8,color:C.text,fontSize:13,padding:"8px 11px",width:"100%",outline:"none",resize:"vertical"}})
+    ),
+    React.createElement("div",{style:{display:"flex",gap:8,justifyContent:"flex-end"}},
+      onCancel&&React.createElement(Btn,{onClick:onCancel},"Annuleren"),
+      React.createElement(Btn,{variant:"primary",onClick:()=>valid&&handleSave(),style:{opacity:valid?1:.4}},"💾  Opslaan")
+    )
+  );
+}
+
+// ─── Bet Table ────────────────────────────────────────────────────────────────
+function BetTable({bets,onResolve,onDelete,onEdit,onDuplicate}){
+  if(!bets.length)return React.createElement(Empty,{text:"Geen weddenschappen gevonden"});
+  return React.createElement("div",{style:{overflowX:"auto"}},
+    React.createElement("table",{style:{width:"100%",borderCollapse:"collapse",fontSize:12}},
+      React.createElement("thead",null,
+        React.createElement("tr",{style:{borderBottom:"1px solid "+C.border}},
+          ["Datum","Bookmaker","Selectie(s)","Type","Reden","Inzet","Quote","Status","Resultaat",""].map(h=>
+            React.createElement("th",{key:h,style:{padding:"6px 8px",textAlign:"left",color:C.text3,fontWeight:600,whiteSpace:"nowrap",fontSize:11,textTransform:"uppercase",letterSpacing:"0.05em"}},h)
+          )
+        )
+      ),
+      React.createElement("tbody",null,
+        bets.map(bet=>{
+          const profit=calcProfit(bet);
+          const selText=bet.selections?.map(s=>s.event||s.sport).filter(Boolean).join(" · ")||"—";
+          return React.createElement("tr",{key:bet.id,style:{borderBottom:"1px solid "+C.border+"88",transition:"background .1s"},onMouseEnter:e=>e.currentTarget.style.background=C.bg2,onMouseLeave:e=>e.currentTarget.style.background="transparent"},
+            React.createElement("td",{style:{padding:"9px 8px",whiteSpace:"nowrap",color:C.text3,fontVariantNumeric:"tabular-nums"}},bet.date),
+            React.createElement("td",{style:{padding:"9px 8px",fontWeight:600}},bet.bookmaker),
+            React.createElement("td",{style:{padding:"9px 8px",maxWidth:180,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap",color:C.text2},title:selText},selText),
+            React.createElement("td",{style:{padding:"9px 8px"}},
+              React.createElement(Badge,{color:bet.betType==="Combinatie"?C.purple:C.accent},bet.betType),
+              bet.stakeType==="Gratis Weddenschap"&&React.createElement("span",{style:{marginLeft:4}},React.createElement(Badge,{color:C.yellow},"GB"))
+            ),
+            React.createElement("td",{style:{padding:"9px 8px",color:C.text3,fontSize:11,maxWidth:100,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}},bet.reason||"—"),
+            React.createElement("td",{style:{padding:"9px 8px",whiteSpace:"nowrap",fontVariantNumeric:"tabular-nums"}},"€"+bet.stake),
+            React.createElement("td",{style:{padding:"9px 8px",fontVariantNumeric:"tabular-nums"}},bet.totalOdds),
+            React.createElement("td",{style:{padding:"9px 8px"}},React.createElement(Badge,{color:STATUS_CLR[bet.status]||C.text3},bet.status)),
+            React.createElement("td",{style:{padding:"9px 8px",color:bet.status==="Open"?C.text3:profit>=0?C.green:C.red,fontWeight:700,whiteSpace:"nowrap",fontVariantNumeric:"tabular-nums"}},
+              bet.status==="Open"?"—":(profit>=0?"+":"")+fmtC(profit)
+            ),
+            React.createElement("td",{style:{padding:"9px 8px"}},
+              React.createElement("div",{style:{display:"flex",gap:3}},
+                bet.status==="Open"&&onResolve&&React.createElement(Btn,{small:true,variant:"ghost",onClick:()=>onResolve(bet),title:"Afronden"},"✓"),
+                onDuplicate&&React.createElement(Btn,{small:true,variant:"ghost",onClick:()=>onDuplicate(bet),title:"Dupliceren"},"⧉"),
+                onEdit&&React.createElement(Btn,{small:true,variant:"ghost",onClick:()=>onEdit(bet),title:"Bewerken"},"✏"),
+                onDelete&&React.createElement(Btn,{small:true,variant:"ghost",onClick:()=>onDelete(bet.id),title:"Verwijderen"},"🗑")
+              )
+            )
+          );
+        })
+      )
+    )
+  );
+}
+
+// ─── Dashboard ────────────────────────────────────────────────────────────────
+function Dashboard({bets,onAdd}){
+  const settled=bets.filter(b=>b.status!=="Open"&&b.status!=="Void");
+  const won=settled.filter(b=>b.status==="Gewonnen");
+  const totalStaked=bets.filter(b=>b.stakeType!=="Gratis Weddenschap").reduce((a,b)=>a+parseFloat(b.stake||0),0);
+  const netProfit=settled.reduce((a,b)=>a+calcProfit(b),0);
+  const roi=totalStaked>0?(netProfit/totalStaked)*100:0;
+  const winRate=settled.length>0?(won.length/settled.length)*100:0;
+  const openCount=bets.filter(b=>b.status==="Open").length;
+  const totalReturned=settled.reduce((a,b)=>a+calcPayout(b),0);
+
+  const profitData=useMemo(()=>{
+    const map={};
+    [...bets].sort((a,b)=>a.date.localeCompare(b.date)).filter(b=>b.status!=="Open"&&b.status!=="Void").forEach(b=>{map[b.date]=(map[b.date]||0)+calcProfit(b)});
+    let cum=0;
+    return Object.entries(map).map(([date,p])=>{cum+=p;return{date:date.slice(5),cum:parseFloat(fmt(cum)),daily:parseFloat(fmt(p))};});
+  },[bets]);
+
+  const monthData=useMemo(()=>{
+    const map={};
+    bets.filter(b=>b.status!=="Open"&&b.status!=="Void").forEach(b=>{const m=b.date.slice(0,7);map[m]=(map[m]||0)+calcProfit(b)});
+    return Object.entries(map).sort().map(([m,p])=>({month:MONTH_NL[parseInt(m.slice(5))-1]+" '"+m.slice(2,4),profit:parseFloat(fmt(p))}));
+  },[bets]);
+
+  const {maxW,maxL}=useMemo(()=>streak(bets),[bets]);
+
+  return React.createElement("div",{className:"fade-in"},
+    React.createElement("div",{style:{display:"flex",justifyContent:"space-between",alignItems:"flex-start",marginBottom:28}},
+      React.createElement("div",null,
+        React.createElement("h1",{style:{margin:0,fontSize:22,fontWeight:800,letterSpacing:"-0.5px"}},"Dashboard"),
+        React.createElement("p",{style:{margin:"4px 0 0",fontSize:13,color:C.text3}},"Welkom terug — "+bets.length+" weddenschappen geregistreerd")
+      ),
+      React.createElement(Btn,{variant:"primary",onClick:onAdd,icon:"＋"},"Weddenschap toevoegen")
+    ),
+    React.createElement("div",{style:{display:"grid",gridTemplateColumns:"repeat(3,1fr)",gap:10,marginBottom:20}},
+      React.createElement(KPICard,{label:"Totaal ingezet",value:fmtC(totalStaked),icon:"💰",color:C.text}),
+      React.createElement(KPICard,{label:"Totaal ontvangen",value:fmtC(totalReturned),icon:"↩",color:C.text}),
+      React.createElement(KPICard,{label:"Netto winst/verlies",value:(netProfit>=0?"+":"")+fmtC(netProfit),color:netProfit>=0?C.green:C.red,icon:"📈"}),
+      React.createElement(KPICard,{label:"ROI",value:(roi>=0?"+":"")+fmtP(roi),color:roi>=0?C.green:C.red,icon:"%"}),
+      React.createElement(KPICard,{label:"Winstpercentage",value:fmtP(winRate),sub:settled.length+" afgerond · "+openCount+" open",icon:"🎯",color:C.text}),
+      React.createElement(KPICard,{label:"Langste reeks",value:maxW+"W / "+maxL+"L",sub:"Beste winstserie / verliesreeks",icon:"🔥",color:C.text})
+    ),
+    React.createElement("div",{style:{display:"grid",gridTemplateColumns:"3fr 2fr",gap:14,marginBottom:16}},
+      React.createElement(Card,null,
+        React.createElement("p",{style:{margin:"0 0 14px",fontSize:12,color:C.text3,fontWeight:700,textTransform:"uppercase",letterSpacing:"0.06em"}},"Bankroll progressie"),
+        profitData.length>1
+          ?React.createElement(ResponsiveContainer,{width:"100%",height:180},
+            React.createElement(AreaChart,{data:profitData},
+              React.createElement("defs",null,
+                React.createElement("linearGradient",{id:"gr",x1:"0",y1:"0",x2:"0",y2:"1"},
+                  React.createElement("stop",{offset:"5%",stopColor:"#6366f1",stopOpacity:.3}),
+                  React.createElement("stop",{offset:"95%",stopColor:"#6366f1",stopOpacity:0})
+                )
+              ),
+              React.createElement(CartesianGrid,{strokeDasharray:"3 3",stroke:C.border}),
+              React.createElement(XAxis,{dataKey:"date",tick:{fontSize:10,fill:C.text3}}),
+              React.createElement(YAxis,{tick:{fontSize:10,fill:C.text3},tickFormatter:v=>"€"+v}),
+              React.createElement(Tooltip,{...TT,formatter:v=>"€"+fmt(v)}),
+              React.createElement(Area,{type:"monotone",dataKey:"cum",stroke:"#6366f1",strokeWidth:2,fill:"url(#gr)",dot:false})
+            )
+          )
+          :React.createElement(EmptyChart,{text:"Meer data nodig voor grafiek"})
+      ),
+      React.createElement(Card,null,
+        React.createElement("p",{style:{margin:"0 0 14px",fontSize:12,color:C.text3,fontWeight:700,textTransform:"uppercase",letterSpacing:"0.06em"}},"Maandelijks resultaat"),
+        monthData.length>0
+          ?React.createElement(ResponsiveContainer,{width:"100%",height:180},
+            React.createElement(BarChart,{data:monthData},
+              React.createElement(CartesianGrid,{strokeDasharray:"3 3",stroke:C.border}),
+              React.createElement(XAxis,{dataKey:"month",tick:{fontSize:9,fill:C.text3}}),
+              React.createElement(YAxis,{tick:{fontSize:10,fill:C.text3},tickFormatter:v=>"€"+v}),
+              React.createElement(Tooltip,{...TT,formatter:v=>"€"+fmt(v)}),
+              React.createElement(Bar,{dataKey:"profit",radius:[4,4,0,0]},
+                monthData.map((m,i)=>React.createElement(Cell,{key:i,fill:m.profit>=0?C.green:C.red}))
+              )
+            )
+          )
+          :React.createElement(EmptyChart,{text:"Nog geen afgesloten weddenschappen"})
+      )
+    ),
+    React.createElement(Card,null,
+      React.createElement("p",{style:{margin:"0 0 14px",fontSize:12,color:C.text3,fontWeight:700,textTransform:"uppercase",letterSpacing:"0.06em"}},"Recente weddenschappen"),
+      bets.length===0?React.createElement(Empty,{text:"Nog geen weddenschappen",sub:"Klik op 'Weddenschap toevoegen' om te beginnen"}):
+      React.createElement(BetTable,{bets:bets.slice(0,7)})
+    )
+  );
+}
+
+// ─── Open Bets ────────────────────────────────────────────────────────────────
+function OpenBets({bets,onResolve,onDelete}){
+  const [resolving,setResolving]=useState(null);
+  const [cashOut,setCashOut]=useState("");
+  const open=bets.filter(b=>b.status==="Open");
+
+  function resolve(bet,status,co){onResolve(bet.id,status,co);setResolving(null);setCashOut("");}
+
+  return React.createElement("div",{className:"fade-in"},
+    React.createElement("div",{style:{marginBottom:24}},
+      React.createElement("h1",{style:{margin:0,fontSize:22,fontWeight:800,letterSpacing:"-0.5px"}},"Open weddenschappen"),
+      React.createElement("p",{style:{margin:"4px 0 0",fontSize:13,color:C.text3}},open.length+" weddenschappen in afwachting")
+    ),
+    open.length===0?React.createElement(Empty,{text:"Geen open weddenschappen",sub:"Voeg een weddenschap toe om te beginnen"}):
+    React.createElement("div",{style:{display:"flex",flexDirection:"column",gap:10}},
+      open.map(bet=>{
+        const potProfit=bet.stakeType==="Gratis Weddenschap"
+          ?(parseFloat(bet.totalOdds||1)-1)*parseFloat(bet.stake||0)
+          :parseFloat(bet.stake||0)*parseFloat(bet.totalOdds||1)-parseFloat(bet.stake||0);
+        return React.createElement(Card,{key:bet.id},
+          React.createElement("div",{style:{display:"flex",justifyContent:"space-between",alignItems:"flex-start",flexWrap:"wrap",gap:12}},
+            React.createElement("div",{style:{flex:1}},
+              React.createElement("div",{style:{display:"flex",gap:6,alignItems:"center",marginBottom:8,flexWrap:"wrap"}},
+                React.createElement("span",{style:{fontWeight:700,fontSize:15}},bet.bookmaker),
+                React.createElement(Badge,{color:STATUS_CLR.Open},"Open"),
+                React.createElement(Badge,{color:bet.betType==="Combinatie"?C.purple:C.accent},bet.betType),
+                bet.stakeType==="Gratis Weddenschap"&&React.createElement(Badge,{color:C.yellow},"Gratis Weddenschap"),
+                bet.reason&&React.createElement(Badge,{color:C.text3},bet.reason)
+              ),
+              React.createElement("p",{style:{margin:"0 0 8px",fontSize:12,color:C.text3}},bet.date+" · €"+bet.stake+" inzet · "+bet.totalOdds+"x quote"),
+              bet.selections?.length>0&&React.createElement("div",{style:{display:"flex",flexDirection:"column",gap:3}},
+                bet.selections.map((s,i)=>React.createElement("div",{key:i,style:{fontSize:12,color:C.text2,display:"flex",gap:6,flexWrap:"wrap",alignItems:"center"}},
+                  React.createElement("span",{style:{color:C.text3}},s.sport),
+                  s.competition&&React.createElement(Fragment,null,React.createElement("span",{style:{color:C.border2}},"·"),React.createElement("span",{style:{color:C.text3}},s.competition)),
+                  React.createElement("span",{style:{color:C.border2}},"·"),
+                  React.createElement("span",null,s.event||"—"),
+                  React.createElement("span",{style:{color:C.border2}},"·"),
+                  React.createElement("span",{style:{color:C.text2}},s.market),
+                  React.createElement("span",{style:{color:C.border2}},"·"),
+                  React.createElement("span",{style:{color:C.text,fontWeight:600}},s.odds)
+                ))
+              )
+            ),
+            React.createElement("div",{style:{textAlign:"right"}},
+              React.createElement("p",{style:{margin:"0 0 2px",fontSize:11,color:C.text3}},"Potentiële winst"),
+              React.createElement("p",{style:{margin:0,fontSize:22,fontWeight:800,color:C.green,letterSpacing:"-0.5px"}},"+"+fmtC(potProfit))
+            )
+          ),
+          React.createElement("div",{style:{display:"flex",gap:6,marginTop:12,paddingTop:12,borderTop:"1px solid "+C.border,flexWrap:"wrap"}},
+            React.createElement(Btn,{small:true,variant:"success",onClick:()=>resolve(bet,"Gewonnen")},"🏆 Gewonnen"),
+            React.createElement(Btn,{small:true,variant:"danger",onClick:()=>resolve(bet,"Verloren")},"✕ Verloren"),
+            React.createElement(Btn,{small:true,variant:"subtle",onClick:()=>resolve(bet,"Void")},"Void"),
+            React.createElement(Btn,{small:true,variant:"warning",onClick:()=>setResolving(bet)},"💵 Cash Out"),
+            React.createElement(Btn,{small:true,variant:"ghost",onClick:()=>onDelete(bet.id),style:{marginLeft:"auto"}},"Verwijderen")
+          )
+        );
+      })
+    ),
+    resolving&&React.createElement(Modal,{title:"Cash Out — "+resolving.bookmaker,onClose:()=>{setResolving(null);setCashOut("")}},
+      React.createElement(Inp,{label:"Ontvangen bedrag (€)",type:"number",value:cashOut,onChange:e=>setCashOut(e.target.value),placeholder:"Vul het cash out bedrag in"}),
+      React.createElement("div",{style:{display:"flex",gap:8,justifyContent:"flex-end"}},
+        React.createElement(Btn,{onClick:()=>{setResolving(null);setCashOut("")}},"Annuleren"),
+        React.createElement(Btn,{variant:"warning",onClick:()=>cashOut&&resolve(resolving,"Cash Out",cashOut)},"Bevestigen")
+      )
+    )
+  );
+}
+
+// ─── History ──────────────────────────────────────────────────────────────────
+function History({bets,onDelete,onEdit,onDuplicate,bookmakers}){
+  const [search,setSearch]=useState("");
+  const [fl,setFl]=useState({sport:"",bookmaker:"",stakeType:"",betType:"",status:"",oddsMin:"",oddsMax:"",dateFrom:"",dateTo:"",competition:"",profitMin:"",profitMax:"",reason:""});
+  const [sort,setSort]=useState({k:"date",d:"desc"});
+  const [editing,setEditing]=useState(null);
+  const setF=(k,v)=>setFl(p=>({...p,[k]:v}));
+
+  const allCompetitions=useMemo(()=>{
+    const s=new Set();bets.forEach(b=>b.selections?.forEach(sel=>{if(sel.competition)s.add(sel.competition)}));
+    return[...s].sort();
+  },[bets]);
+
+  const filtered=useMemo(()=>{
+    return bets.filter(b=>{
+      const q=search.toLowerCase();
+      const ms=!q||b.bookmaker.toLowerCase().includes(q)||b.selections?.some(s=>s.event?.toLowerCase().includes(q)||s.competition?.toLowerCase().includes(q)||s.sport?.toLowerCase().includes(q));
+      const msp=!fl.sport||b.selections?.some(s=>s.sport===fl.sport);
+      const mbk=!fl.bookmaker||b.bookmaker===fl.bookmaker;
+      const mst=!fl.stakeType||b.stakeType===fl.stakeType;
+      const mbt=!fl.betType||b.betType===fl.betType;
+      const mss=!fl.status||b.status===fl.status;
+      const odds=parseFloat(b.totalOdds||0);
+      const momin=!fl.oddsMin||odds>=parseFloat(fl.oddsMin);
+      const momax=!fl.oddsMax||odds<=parseFloat(fl.oddsMax);
+      const mdf=!fl.dateFrom||b.date>=fl.dateFrom;
+      const mdt=!fl.dateTo||b.date<=fl.dateTo;
+      const mc=!fl.competition||b.selections?.some(s=>s.competition===fl.competition);
+      const profit=calcProfit(b);
+      const mpmin=!fl.profitMin||profit>=parseFloat(fl.profitMin);
+      const mpmax=!fl.profitMax||profit<=parseFloat(fl.profitMax);
+      const mr=!fl.reason||b.reason===fl.reason;
+      return ms&&msp&&mbk&&mst&&mbt&&mss&&momin&&momax&&mdf&&mdt&&mc&&mpmin&&mpmax&&mr;
+    }).sort((a,b)=>{
+      let va=a[sort.k],vb=b[sort.k];
+      if(sort.k==="profit"){va=calcProfit(a);vb=calcProfit(b);}
+      if(sort.k==="stake"){va=parseFloat(a.stake||0);vb=parseFloat(b.stake||0);}
+      if(sort.k==="totalOdds"){va=parseFloat(a.totalOdds||0);vb=parseFloat(b.totalOdds||0);}
+      return sort.d==="asc"?(va<vb?-1:va>vb?1:0):(va>vb?-1:va<vb?1:0);
+    });
+  },[bets,search,fl,sort]);
+
+  const toggleSort=k=>setSort(s=>({k,d:s.k===k&&s.d==="asc"?"desc":"asc"}));
+  const hasFilter=search||Object.values(fl).some(Boolean);
+  const clearFilters=()=>{setSearch("");setFl({sport:"",bookmaker:"",stakeType:"",betType:"",status:"",oddsMin:"",oddsMax:"",dateFrom:"",dateTo:"",competition:"",profitMin:"",profitMax:"",reason:""});};
+
+  return React.createElement("div",{className:"fade-in"},
+    React.createElement("div",{style:{marginBottom:20}},
+      React.createElement("h1",{style:{margin:0,fontSize:22,fontWeight:800,letterSpacing:"-0.5px"}},"Geschiedenis"),
+      React.createElement("p",{style:{margin:"4px 0 0",fontSize:13,color:C.text3}},filtered.length+" van "+bets.length+" weddenschappen")
+    ),
+    React.createElement(Card,{style:{marginBottom:12}},
+      React.createElement("input",{placeholder:"🔍  Zoeken op bookmaker, wedstrijd, competitie...",value:search,onChange:e=>setSearch(e.target.value),style:{background:C.bg2,border:"1px solid "+C.border2,borderRadius:9,color:C.text,fontSize:13,padding:"9px 13px",width:"100%",outline:"none",marginBottom:12}}),
+      React.createElement("div",{style:{display:"grid",gridTemplateColumns:"repeat(4,1fr)",gap:8}},
+        React.createElement(SelEl,{label:"Sport",value:fl.sport,onChange:e=>setF("sport",e.target.value),style:{marginBottom:0}},React.createElement("option",{value:""},"Alle sporten"),...SPORTS.map(s=>React.createElement("option",{key:s},s))),
+        React.createElement(SelEl,{label:"Bookmaker",value:fl.bookmaker,onChange:e=>setF("bookmaker",e.target.value),style:{marginBottom:0}},React.createElement("option",{value:""},"Alle bookmakers"),...bookmakers.map(b=>React.createElement("option",{key:b},b))),
+        React.createElement(SelEl,{label:"Status",value:fl.status,onChange:e=>setF("status",e.target.value),style:{marginBottom:0}},React.createElement("option",{value:""},"Alle statussen"),...["Open","Gewonnen","Verloren","Void","Cash Out"].map(s=>React.createElement("option",{key:s},s))),
+        React.createElement(SelEl,{label:"Type inzet",value:fl.stakeType,onChange:e=>setF("stakeType",e.target.value),style:{marginBottom:0}},React.createElement("option",{value:""},"Alle types"),React.createElement("option",null,"Cash"),React.createElement("option",null,"Gratis Weddenschap")),
+        React.createElement(SelEl,{label:"Type weddenschap",value:fl.betType,onChange:e=>setF("betType",e.target.value),style:{marginBottom:0}},React.createElement("option",{value:""},"Alle types"),React.createElement("option",null,"Enkel"),React.createElement("option",null,"Combinatie")),
+        React.createElement(SelEl,{label:"Reden",value:fl.reason,onChange:e=>setF("reason",e.target.value),style:{marginBottom:0}},React.createElement("option",{value:""},"Alle redenen"),...BET_REASONS.map(r=>React.createElement("option",{key:r},r))),
+        React.createElement(SelEl,{label:"Competitie",value:fl.competition,onChange:e=>setF("competition",e.target.value),style:{marginBottom:0}},React.createElement("option",{value:""},"Alle competities"),...allCompetitions.map(c=>React.createElement("option",{key:c},c))),
+        React.createElement("div",null)
+      ),
+      React.createElement("div",{style:{display:"grid",gridTemplateColumns:"repeat(4,1fr)",gap:8,marginTop:8}}),
+      React.createElement("div",{style:{display:"grid",gridTemplateColumns:"repeat(4,1fr)",gap:8,marginTop:8}},
+        React.createElement(Inp,{label:"Datum van",type:"date",value:fl.dateFrom,onChange:e=>setF("dateFrom",e.target.value),style:{marginBottom:0}}),
+        React.createElement(Inp,{label:"Datum tot",type:"date",value:fl.dateTo,onChange:e=>setF("dateTo",e.target.value),style:{marginBottom:0}}),
+        React.createElement(Inp,{label:"Quote min",type:"number",value:fl.oddsMin,onChange:e=>setF("oddsMin",e.target.value),style:{marginBottom:0},placeholder:"1.00"}),
+        React.createElement(Inp,{label:"Quote max",type:"number",value:fl.oddsMax,onChange:e=>setF("oddsMax",e.target.value),style:{marginBottom:0},placeholder:"50.00"}),
+        React.createElement(Inp,{label:"Winst min (€)",type:"number",value:fl.profitMin,onChange:e=>setF("profitMin",e.target.value),style:{marginBottom:0},placeholder:"-100"}),
+        React.createElement(Inp,{label:"Winst max (€)",type:"number",value:fl.profitMax,onChange:e=>setF("profitMax",e.target.value),style:{marginBottom:0},placeholder:"500"})
+      ),
+      hasFilter&&React.createElement("div",{style:{marginTop:10}},React.createElement(Btn,{small:true,variant:"ghost",onClick:clearFilters},"✕  Filters wissen"))
+    ),
+    React.createElement(Card,null,
+      React.createElement("div",{style:{display:"flex",gap:6,marginBottom:14,flexWrap:"wrap",alignItems:"center"}},
+        React.createElement("span",{style:{fontSize:11,color:C.text3,marginRight:4,textTransform:"uppercase",letterSpacing:"0.05em",fontWeight:600}},"Sorteren:"),
+        [["date","Datum"],["bookmaker","Bookmaker"],["stake","Inzet"],["totalOdds","Quote"],["profit","Resultaat"]].map(([k,l])=>
+          React.createElement(Btn,{key:k,small:true,variant:sort.k===k?"primary":"subtle",onClick:()=>toggleSort(k)},l+(sort.k===k?(sort.d==="asc"?" ↑":" ↓"):""))
+        )
+      ),
+      React.createElement(BetTable,{bets:filtered,onDelete,onEdit:setEditing,onDuplicate})
+    ),
+    editing&&React.createElement(Modal,{title:"Weddenschap bewerken",onClose:()=>setEditing(null),wide:true},
+      React.createElement(AddBetForm,{initial:editing,bookmakers,onSave:u=>{onEdit({...editing,...u});setEditing(null)},onCancel:()=>setEditing(null)})
+    )
+  );
+}
+
+// ─── Analytics ────────────────────────────────────────────────────────────────
+function Analytics({bets}){
+  const [tab,setTab]=useState("sport");
+  const settled=bets.filter(b=>b.status!=="Open"&&b.status!=="Void");
+
+  function statGroup(arr,keyFn,labelKey){
+    const map={};
+    arr.forEach(bet=>{
+      const keys=keyFn(bet);
+      keys.forEach(key=>{
+        if(!key)return;
+        if(!map[key])map[key]={[labelKey]:key,count:0,staked:0,profit:0,won:0};
+        map[key].count++;
+        if(bet.stakeType!=="Gratis Weddenschap")map[key].staked+=parseFloat(bet.stake||0)/(keys.length);
+        map[key].profit+=calcProfit(bet)/(keys.length);
+        if(bet.status==="Gewonnen")map[key].won++;
+      });
+    });
+    return Object.values(map).map(r=>({...r,roi:r.staked>0?parseFloat(fmt((r.profit/r.staked)*100)):0,winRate:r.count>0?parseFloat(fmt((r.won/r.count)*100)):0,profit:parseFloat(fmt(r.profit)),staked:parseFloat(fmt(r.staked))})).sort((a,b)=>b.profit-a.profit);
+  }
+
+  const bySport=useMemo(()=>statGroup(settled,b=>(b.selections||[]).map(s=>s.sport||"Overig"),"sport"),[settled]);
+  const byComp=useMemo(()=>statGroup(settled,b=>(b.selections||[]).map(s=>s.competition).filter(Boolean),"competition"),[settled]);
+  const byBook=useMemo(()=>statGroup(settled,b=>[b.bookmaker],"bookmaker"),[settled]);
+  const byReason=useMemo(()=>statGroup(settled,b=>[b.reason||"Overig"],"reason"),[settled]);
+
+  const byOdds=useMemo(()=>ODDS_RANGES.map(range=>{
+    const inR=settled.filter(b=>{const o=parseFloat(b.totalOdds||0);return o>=range.min&&o<range.max;});
+    const staked=inR.filter(b=>b.stakeType!=="Gratis Weddenschap").reduce((a,b)=>a+parseFloat(b.stake||0),0);
+    const profit=inR.reduce((a,b)=>a+calcProfit(b),0);
+    const won=inR.filter(b=>b.status==="Gewonnen").length;
+    return{label:range.label,count:inR.length,staked:parseFloat(fmt(staked)),profit:parseFloat(fmt(profit)),roi:staked>0?parseFloat(fmt((profit/staked)*100)):0,winRate:inR.length>0?parseFloat(fmt((won/inR.length)*100)):0};
+  }),[settled]);
+
+  const stakeStats=useMemo(()=>{
+    const fn=(arr,type)=>{
+      const staked=arr.filter(b=>b.stakeType!=="Gratis Weddenschap").reduce((a,b)=>a+parseFloat(b.stake||0),0);
+      const profit=arr.reduce((a,b)=>a+calcProfit(b),0);
+      const won=arr.filter(b=>b.status==="Gewonnen").length;
+      return{type,count:arr.length,staked:parseFloat(fmt(staked)),profit:parseFloat(fmt(profit)),roi:staked>0?parseFloat(fmt((profit/staked)*100)):0,winRate:arr.length>0?parseFloat(fmt((won/arr.length)*100)):0};
+    };
+    return[fn(settled.filter(b=>b.stakeType!=="Gratis Weddenschap"),"Cash"),fn(settled.filter(b=>b.stakeType==="Gratis Weddenschap"),"Gratis Weddenschap")];
+  },[settled]);
+
+  const betTypeStats=useMemo(()=>{
+    const fn=(arr,type)=>{
+      const staked=arr.filter(b=>b.stakeType!=="Gratis Weddenschap").reduce((a,b)=>a+parseFloat(b.stake||0),0);
+      const profit=arr.reduce((a,b)=>a+calcProfit(b),0);
+      const won=arr.filter(b=>b.status==="Gewonnen").length;
+      return{type,count:arr.length,staked:parseFloat(fmt(staked)),profit:parseFloat(fmt(profit)),roi:staked>0?parseFloat(fmt((profit/staked)*100)):0,winRate:arr.length>0?parseFloat(fmt((won/arr.length)*100)):0};
+    };
+    return[fn(settled.filter(b=>b.betType==="Enkel"),"Enkel"),fn(settled.filter(b=>b.betType==="Combinatie"),"Combinatie")];
+  },[settled]);
+
+  // Free bet analytics
+  const freeBetStats=useMemo(()=>{
+    const all=bets.filter(b=>b.stakeType==="Gratis Weddenschap");
+    const used=all.filter(b=>b.status!=="Open");
+    const won=used.filter(b=>b.status==="Gewonnen"||b.status==="Cash Out");
+    const totalReceived=all.reduce((a,b)=>a+parseFloat(b.stake||0),0);
+    const totalUsed=used.reduce((a,b)=>a+parseFloat(b.stake||0),0);
+    const cashGenerated=used.reduce((a,b)=>a+calcPayout(b),0);
+    const convRate=totalUsed>0?(cashGenerated/totalUsed)*100:0;
+    return{totalReceived:parseFloat(fmt(totalReceived)),totalUsed:parseFloat(fmt(totalUsed)),cashGenerated:parseFloat(fmt(cashGenerated)),convRate:parseFloat(fmt(convRate)),count:all.length,usedCount:used.length};
+  },[bets]);
+
+  function StatTable({data,cols,maxRows}){
+    const rows=maxRows?data.slice(0,maxRows):data;
+    if(!rows.length)return React.createElement(Empty,{text:"Onvoldoende data"});
+    return React.createElement("div",{style:{overflowX:"auto"}},
+      React.createElement("table",{style:{width:"100%",borderCollapse:"collapse",fontSize:12}},
+        React.createElement("thead",null,
+          React.createElement("tr",{style:{borderBottom:"1px solid "+C.border}},
+            cols.map(c=>React.createElement("th",{key:c.k,style:{padding:"5px 8px",textAlign:"left",color:C.text3,fontWeight:600,whiteSpace:"nowrap",textTransform:"uppercase",letterSpacing:"0.05em",fontSize:10}},c.l))
+          )
+        ),
+        React.createElement("tbody",null,
+          rows.map((row,i)=>React.createElement("tr",{key:i,style:{borderBottom:"1px solid "+C.border+"66"},onMouseEnter:e=>e.currentTarget.style.background=C.bg2,onMouseLeave:e=>e.currentTarget.style.background="transparent"},
+            cols.map(c=>{
+              const v=row[c.k];
+              const col=c.color?(v>=0?C.green:C.red):C.text;
+              return React.createElement("td",{key:c.k,style:{padding:"8px 8px",color:col,fontWeight:c.bold?700:400,fontVariantNumeric:"tabular-nums"}},c.fmt?c.fmt(v):v);
+            })
+          ))
+        )
+      )
+    );
+  }
+
+  function Sec({title,children,style:s}){
+    return React.createElement(Card,{style:{marginBottom:14,...s}},
+      React.createElement("p",{style:{margin:"0 0 16px",fontSize:11,color:C.text3,fontWeight:700,textTransform:"uppercase",letterSpacing:"0.08em"}},title),
+      children
+    );
+  }
+
+  const TABS=[["sport","Per sport"],["competition","Per competitie"],["bookmaker","Per bookmaker"],["odds","Per quote"],["reason","Per reden"],["type","Type analyse"],["freebets","Gratis weddenschappen"]];
+
+  if(!settled.length)return React.createElement("div",{className:"fade-in"},
+    React.createElement("h1",{style:{margin:"0 0 8px",fontSize:22,fontWeight:800}},"Analyse"),
+    React.createElement(Empty,{text:"Nog geen afgesloten weddenschappen",sub:"Voeg weddenschappen toe en sluit ze af om analyses te zien"})
+  );
+
+  const profCols=(labelKey,labelName)=>[
+    {k:labelKey,l:labelName,bold:true},
+    {k:"count",l:"Weddenschappen"},
+    {k:"staked",l:"Ingezet",fmt:fmtC},
+    {k:"profit",l:"W/V",fmt:v=>(v>=0?"+":"")+fmtC(v),color:true},
+    {k:"roi",l:"ROI",fmt:v=>(v>=0?"+":"")+fmtP(v),color:true},
+    {k:"winRate",l:"Win%",fmt:fmtP},
+  ];
+
+  return React.createElement("div",{className:"fade-in"},
+    React.createElement("div",{style:{marginBottom:20}},
+      React.createElement("h1",{style:{margin:0,fontSize:22,fontWeight:800,letterSpacing:"-0.5px"}},"Analyse"),
+      React.createElement("p",{style:{margin:"4px 0 0",fontSize:13,color:C.text3}},settled.length+" afgesloten weddenschappen geanalyseerd")
+    ),
+    // Tab bar
+    React.createElement("div",{style:{display:"flex",gap:4,marginBottom:18,flexWrap:"wrap",borderBottom:"1px solid "+C.border,paddingBottom:0}},
+      TABS.map(([k,l])=>React.createElement("button",{key:k,onClick:()=>setTab(k),style:{padding:"8px 14px",fontSize:12,fontWeight:tab===k?700:500,background:"none",border:"none",cursor:"pointer",color:tab===k?C.accent:C.text3,borderBottom:tab===k?"2px solid "+C.accent:"2px solid transparent",marginBottom:-1,transition:"all .15s",borderRadius:"4px 4px 0 0"}},l))
+    ),
+
+    tab==="sport"&&React.createElement(Sec,{title:"Prestaties per sport"},
+      React.createElement("div",{style:{display:"grid",gridTemplateColumns:"1fr 1fr",gap:14}},
+        React.createElement(StatTable,{data:bySport,cols:profCols("sport","Sport")}),
+        bySport.length>0&&React.createElement(ResponsiveContainer,{width:"100%",height:220},
+          React.createElement(BarChart,{data:bySport,layout:"vertical"},
+            React.createElement(CartesianGrid,{strokeDasharray:"3 3",stroke:C.border}),
+            React.createElement(XAxis,{type:"number",tick:{fontSize:10,fill:C.text3},tickFormatter:v=>"€"+v}),
+            React.createElement(YAxis,{type:"category",dataKey:"sport",tick:{fontSize:10,fill:C.text3},width:70}),
+            React.createElement(Tooltip,{...TT,formatter:v=>"€"+fmt(v)}),
+            React.createElement(Bar,{dataKey:"profit",radius:[0,4,4,0]},bySport.map((e,i)=>React.createElement(Cell,{key:i,fill:e.profit>=0?C.green:C.red})))
+          )
+        )
+      )
+    ),
+
+    tab==="competition"&&React.createElement(Sec,{title:"Prestaties per competitie"},
+      byComp.length===0?React.createElement(Empty,{text:"Geen competitie-data beschikbaar",sub:"Voeg competities toe bij je selecties"}):
+      React.createElement("div",{style:{display:"grid",gridTemplateColumns:"1fr 1fr",gap:14}},
+        React.createElement(StatTable,{data:byComp,cols:profCols("competition","Competitie")}),
+        byComp.length>0&&React.createElement(ResponsiveContainer,{width:"100%",height:Math.max(200,byComp.length*34)},
+          React.createElement(BarChart,{data:byComp.slice(0,10),layout:"vertical"},
+            React.createElement(CartesianGrid,{strokeDasharray:"3 3",stroke:C.border}),
+            React.createElement(XAxis,{type:"number",tick:{fontSize:10,fill:C.text3},tickFormatter:v=>"€"+v}),
+            React.createElement(YAxis,{type:"category",dataKey:"competition",tick:{fontSize:10,fill:C.text3},width:90}),
+            React.createElement(Tooltip,{...TT,formatter:v=>"€"+fmt(v)}),
+            React.createElement(Bar,{dataKey:"profit",radius:[0,4,4,0]},byComp.slice(0,10).map((e,i)=>React.createElement(Cell,{key:i,fill:e.profit>=0?C.cyan:C.red})))
+          )
+        )
+      )
+    ),
+
+    tab==="bookmaker"&&React.createElement(Sec,{title:"Prestaties per bookmaker"},
+      React.createElement("div",{style:{display:"grid",gridTemplateColumns:"1fr 1fr",gap:14}},
+        React.createElement(StatTable,{data:byBook,cols:profCols("bookmaker","Bookmaker")}),
+        byBook.length>0&&React.createElement(ResponsiveContainer,{width:"100%",height:220},
+          React.createElement(BarChart,{data:byBook,layout:"vertical"},
+            React.createElement(CartesianGrid,{strokeDasharray:"3 3",stroke:C.border}),
+            React.createElement(XAxis,{type:"number",tick:{fontSize:10,fill:C.text3},tickFormatter:v=>"€"+v}),
+            React.createElement(YAxis,{type:"category",dataKey:"bookmaker",tick:{fontSize:10,fill:C.text3},width:80}),
+            React.createElement(Tooltip,{...TT,formatter:v=>"€"+fmt(v)}),
+            React.createElement(Bar,{dataKey:"profit",radius:[0,4,4,0]},byBook.map((e,i)=>React.createElement(Cell,{key:i,fill:e.profit>=0?C.accent:C.red})))
+          )
+        )
+      )
+    ),
+
+    tab==="odds"&&React.createElement(Sec,{title:"Prestaties per quotebereik"},
+      React.createElement("div",{style:{display:"grid",gridTemplateColumns:"1fr 1fr",gap:14}},
+        React.createElement(StatTable,{data:byOdds,cols:[{k:"label",l:"Bereik",bold:true},{k:"count",l:"Aantal"},{k:"profit",l:"W/V",fmt:v=>(v>=0?"+":"")+fmtC(v),color:true},{k:"roi",l:"ROI",fmt:v=>(v>=0?"+":"")+fmtP(v),color:true},{k:"winRate",l:"Win%",fmt:fmtP}]}),
+        React.createElement(ResponsiveContainer,{width:"100%",height:200},
+          React.createElement(BarChart,{data:byOdds},
+            React.createElement(CartesianGrid,{strokeDasharray:"3 3",stroke:C.border}),
+            React.createElement(XAxis,{dataKey:"label",tick:{fontSize:9,fill:C.text3}}),
+            React.createElement(YAxis,{tick:{fontSize:10,fill:C.text3},tickFormatter:v=>v+"%"}),
+            React.createElement(Tooltip,{...TT,formatter:v=>fmt(v)+"%"}),
+            React.createElement(Bar,{dataKey:"roi",radius:[4,4,0,0]},byOdds.map((e,i)=>React.createElement(Cell,{key:i,fill:e.roi>=0?C.accent:C.red})))
+          )
+        )
+      )
+    ),
+
+    tab==="reason"&&React.createElement(Sec,{title:"Prestaties per reden"},
+      React.createElement("div",{style:{display:"grid",gridTemplateColumns:"1fr 1fr",gap:14}},
+        React.createElement(StatTable,{data:byReason,cols:profCols("reason","Reden")}),
+        byReason.length>0&&React.createElement(ResponsiveContainer,{width:"100%",height:220},
+          React.createElement(BarChart,{data:byReason,layout:"vertical"},
+            React.createElement(CartesianGrid,{strokeDasharray:"3 3",stroke:C.border}),
+            React.createElement(XAxis,{type:"number",tick:{fontSize:10,fill:C.text3},tickFormatter:v=>"€"+v}),
+            React.createElement(YAxis,{type:"category",dataKey:"reason",tick:{fontSize:10,fill:C.text3},width:110}),
+            React.createElement(Tooltip,{...TT,formatter:v=>"€"+fmt(v)}),
+            React.createElement(Bar,{dataKey:"profit",radius:[0,4,4,0]},byReason.map((e,i)=>React.createElement(Cell,{key:i,fill:e.profit>=0?C.purple:C.red})))
+          )
+        )
+      )
+    ),
+
+    tab==="type"&&React.createElement("div",null,
+      React.createElement("div",{style:{display:"grid",gridTemplateColumns:"1fr 1fr",gap:14}},
+        React.createElement(Sec,{title:"Cash vs. gratis weddenschappen"},
+          React.createElement(StatTable,{data:stakeStats,cols:[{k:"type",l:"Type",bold:true},{k:"count",l:"Aantal"},{k:"profit",l:"W/V",fmt:v=>(v>=0?"+":"")+fmtC(v),color:true},{k:"roi",l:"ROI",fmt:v=>(v>=0?"+":"")+fmtP(v),color:true},{k:"winRate",l:"Win%",fmt:fmtP}]})
+        ),
+        React.createElement(Sec,{title:"Enkel vs. combinatie"},
+          React.createElement(StatTable,{data:betTypeStats,cols:[{k:"type",l:"Type",bold:true},{k:"count",l:"Aantal"},{k:"profit",l:"W/V",fmt:v=>(v>=0?"+":"")+fmtC(v),color:true},{k:"roi",l:"ROI",fmt:v=>(v>=0?"+":"")+fmtP(v),color:true},{k:"winRate",l:"Win%",fmt:fmtP}]})
+        )
+      )
+    ),
+
+    tab==="freebets"&&React.createElement("div",null,
+      React.createElement("div",{style:{display:"grid",gridTemplateColumns:"repeat(3,1fr)",gap:10,marginBottom:14}},
+        React.createElement(KPICard,{label:"Gratis weddenschappen ontvangen",value:fmtC(freeBetStats.totalReceived),sub:freeBetStats.count+" stuks",icon:"🎁",color:C.yellow}),
+        React.createElement(KPICard,{label:"Gratis weddenschappen gebruikt",value:fmtC(freeBetStats.totalUsed),sub:freeBetStats.usedCount+" stuks",icon:"✅",color:C.text}),
+        React.createElement(KPICard,{label:"Cash gegenereerd",value:fmtC(freeBetStats.cashGenerated),icon:"💵",color:C.green}),
+        React.createElement(KPICard,{label:"Conversieratio",value:fmtP(freeBetStats.convRate),sub:"Cash uit / gebruikt",icon:"📊",color:C.cyan}),
+        React.createElement(KPICard,{label:"Netto winst uit gratis weddenschappen",value:(freeBetStats.cashGenerated>=0?"+":"")+fmtC(freeBetStats.cashGenerated),color:C.green,icon:"🏆"})
+      ),
+      React.createElement(Sec,{title:"Gratis weddenschappen detail"},
+        React.createElement(BetTable,{bets:bets.filter(b=>b.stakeType==="Gratis Weddenschap")})
+      )
+    )
+  );
+}
+
+// ─── Insights ────────────────────────────────────────────────────────────────
+function Insights({bets}){
+  const settled=bets.filter(b=>b.status!=="Open"&&b.status!=="Void");
+
+  const insights=useMemo(()=>{
+    if(!settled.length)return null;
+
+    function groupProfit(keyFn){
+      const map={};
+      settled.forEach(bet=>{
+        const keys=keyFn(bet);
+        keys.forEach(k=>{
+          if(!k)return;
+          if(!map[k])map[k]={key:k,profit:0,count:0,won:0,staked:0};
+          map[k].profit+=calcProfit(bet)/keys.length;
+          map[k].count++;
+          if(bet.status==="Gewonnen")map[k].won++;
+          if(bet.stakeType!=="Gratis Weddenschap")map[k].staked+=parseFloat(bet.stake||0)/keys.length;
+        });
+      });
+      return Object.values(map).map(r=>({...r,roi:r.staked>0?(r.profit/r.staked)*100:0,winRate:r.count>0?(r.won/r.count)*100:0})).sort((a,b)=>b.profit-a.profit);
+    }
+
+    const sports=groupProfit(b=>(b.selections||[]).map(s=>s.sport||"Overig"));
+    const comps=groupProfit(b=>(b.selections||[]).map(s=>s.competition).filter(Boolean));
+    const books=groupProfit(b=>[b.bookmaker]);
+    const oddsG=ODDS_RANGES.map(range=>{
+      const inR=settled.filter(b=>{const o=parseFloat(b.totalOdds||0);return o>=range.min&&o<range.max;});
+      const staked=inR.filter(b=>b.stakeType!=="Gratis Weddenschap").reduce((a,b)=>a+parseFloat(b.stake||0),0);
+      const profit=inR.reduce((a,b)=>a+calcProfit(b),0);
+      return{key:range.label,profit,staked,roi:staked>0?(profit/staked)*100:0,count:inR.length};
+    }).filter(r=>r.count>0);
+
+    // Streaks
+    const {maxW,maxL}=streak(bets);
+
+    // Monthly
+    const monthMap={};
+    settled.forEach(b=>{const m=b.date.slice(0,7);monthMap[m]=(monthMap[m]||0)+calcProfit(b)});
+    const months=Object.entries(monthMap).sort();
+    const bestMonth=months.length?months.reduce((a,b)=>b[1]>a[1]?b:a):null;
+
+    return{sports,comps,books,oddsG,maxW,maxL,bestMonth};
+  },[settled]);
+
+  if(!insights)return React.createElement("div",{className:"fade-in"},
+    React.createElement("h1",{style:{margin:"0 0 8px",fontSize:22,fontWeight:800}},"Inzichten"),
+    React.createElement(Empty,{text:"Nog geen afgesloten weddenschappen",sub:"Sla weddenschappen af om automatische inzichten te zien"})
+  );
+
+  function InsightCard({icon,label,best,bestVal,worst,worstVal,color}){
+    return React.createElement(Card,{style:{display:"grid",gridTemplateColumns:"1fr 1fr",gap:0,padding:0,overflow:"hidden"}},
+      React.createElement("div",{style:{padding:"1rem 1.2rem",borderRight:"1px solid "+C.border}},
+        React.createElement("div",{style:{fontSize:10,color:C.text3,fontWeight:700,textTransform:"uppercase",letterSpacing:"0.06em",marginBottom:10}},icon+" "+label+" — Beste"),
+        React.createElement("div",{style:{fontSize:15,fontWeight:700,marginBottom:4}},best||"—"),
+        React.createElement("div",{style:{fontSize:13,color:C.green,fontWeight:600}},bestVal||"")
+      ),
+      React.createElement("div",{style:{padding:"1rem 1.2rem"}},
+        React.createElement("div",{style:{fontSize:10,color:C.text3,fontWeight:700,textTransform:"uppercase",letterSpacing:"0.06em",marginBottom:10}},icon+" "+label+" — Slechtste"),
+        React.createElement("div",{style:{fontSize:15,fontWeight:700,marginBottom:4}},worst||"—"),
+        React.createElement("div",{style:{fontSize:13,color:C.red,fontWeight:600}},worstVal||"")
+      )
+    );
+  }
+
+  const bestSport=insights.sports[0],worstSport=insights.sports[insights.sports.length-1];
+  const bestComp=insights.comps[0],worstComp=insights.comps[insights.comps.length-1];
+  const bestBook=insights.books[0],worstBook=insights.books[insights.books.length-1];
+  const filteredOdds=insights.oddsG.filter(o=>o.count>=2);
+  const bestOdds=filteredOdds.length?[...filteredOdds].sort((a,b)=>b.roi-a.roi)[0]:null;
+  const worstOdds=filteredOdds.length?[...filteredOdds].sort((a,b)=>a.roi-b.roi)[0]:null;
+
+  return React.createElement("div",{className:"fade-in"},
+    React.createElement("div",{style:{marginBottom:24}},
+      React.createElement("h1",{style:{margin:0,fontSize:22,fontWeight:800,letterSpacing:"-0.5px"}},"Inzichten"),
+      React.createElement("p",{style:{margin:"4px 0 0",fontSize:13,color:C.text3}},"Automatisch gegenereerde analyses op basis van je data")
+    ),
+
+    // Streaks + best month
+    React.createElement("div",{style:{display:"grid",gridTemplateColumns:"repeat(3,1fr)",gap:10,marginBottom:16}},
+      React.createElement(KPICard,{label:"Langste winstserie",value:insights.maxW+" op rij",icon:"🔥",color:C.green}),
+      React.createElement(KPICard,{label:"Langste verliesreeks",value:insights.maxL+" op rij",icon:"❄️",color:C.red}),
+      insights.bestMonth&&React.createElement(KPICard,{label:"Beste maand",
+        value:MONTH_NL[parseInt(insights.bestMonth[0].slice(5))-1]+" '"+insights.bestMonth[0].slice(2,4),
+        sub:"+"+fmtC(insights.bestMonth[1]),icon:"🏆",color:C.yellow})
+    ),
+
+    React.createElement("div",{style:{display:"flex",flexDirection:"column",gap:10}},
+      bestSport&&React.createElement(InsightCard,{icon:"⚽",label:"Sport",best:bestSport.key,bestVal:(bestSport.profit>=0?"+":"")+fmtC(bestSport.profit)+" · ROI "+fmtP(bestSport.roi),worst:worstSport?.key,worstVal:worstSport?(worstSport.profit>=0?"+":"")+fmtC(worstSport.profit)+" · ROI "+fmtP(worstSport.roi):""}),
+      insights.comps.length>1&&React.createElement(InsightCard,{icon:"🏆",label:"Competitie",best:bestComp?.key,bestVal:bestComp?(bestComp.profit>=0?"+":"")+fmtC(bestComp.profit)+" · ROI "+fmtP(bestComp.roi):"",worst:worstComp?.key,worstVal:worstComp?(worstComp.profit>=0?"+":"")+fmtC(worstComp.profit)+" · ROI "+fmtP(worstComp.roi):""}),
+      bestBook&&React.createElement(InsightCard,{icon:"🏦",label:"Bookmaker",best:bestBook.key,bestVal:(bestBook.profit>=0?"+":"")+fmtC(bestBook.profit)+" · ROI "+fmtP(bestBook.roi),worst:worstBook?.key,worstVal:worstBook?(worstBook.profit>=0?"+":"")+fmtC(worstBook.profit)+" · ROI "+fmtP(worstBook.roi):""}),
+      bestOdds&&React.createElement(InsightCard,{icon:"📊",label:"Quotebereik",best:bestOdds.key,bestVal:(bestOdds.profit>=0?"+":"")+fmtC(bestOdds.profit)+" · ROI "+fmtP(bestOdds.roi),worst:worstOdds?.key,worstVal:worstOdds?(worstOdds.profit>=0?"+":"")+fmtC(worstOdds.profit)+" · ROI "+fmtP(worstOdds.roi):""})
+    )
+  );
+}
+
+// ─── Bankroll ────────────────────────────────────────────────────────────────
+function Bankroll({br,setStarting,addTx,deleteTx,bets}){
+  const [amount,setAmount]=useState("");
+  const [type,setType]=useState("Storting");
+  const [note,setNote]=useState("");
+  const [editingStart,setEditingStart]=useState(false);
+  const [newStart,setNewStart]=useState(br.starting||"");
+
+  const summary=useMemo(()=>{
+    const deposits=br.transactions.filter(t=>t.type==="Storting").reduce((a,t)=>a+parseFloat(t.amount||0),0);
+    const withdrawals=br.transactions.filter(t=>t.type==="Opname").reduce((a,t)=>a+parseFloat(t.amount||0),0);
+    const betsProfit=bets.filter(b=>b.status!=="Open"&&b.status!=="Void").reduce((a,b)=>a+calcProfit(b),0);
+    const current=parseFloat(br.starting||0)+deposits-withdrawals+betsProfit;
+    const growth=br.starting>0?((current-br.starting)/br.starting)*100:0;
+    return{deposits,withdrawals,betsProfit,current,growth};
+  },[br,bets]);
+
+  const chartData=useMemo(()=>{
+    const events=[];
+    if(br.starting)events.push({date:"Start",balance:parseFloat(br.starting),label:"Startbankroll"});
+    const sorted=[...br.transactions].sort((a,b)=>a.date.localeCompare(b.date));
+    let bal=parseFloat(br.starting||0);
+    sorted.forEach(t=>{
+      bal+=t.type==="Storting"?parseFloat(t.amount||0):-parseFloat(t.amount||0);
+      events.push({date:t.date,balance:parseFloat(fmt(bal)),label:t.type});
+    });
+    return events;
+  },[br]);
+
+  return React.createElement("div",{className:"fade-in"},
+    React.createElement("div",{style:{marginBottom:24}},
+      React.createElement("h1",{style:{margin:0,fontSize:22,fontWeight:800,letterSpacing:"-0.5px"}},"Bankroll"),
+      React.createElement("p",{style:{margin:"4px 0 0",fontSize:13,color:C.text3}},"Beheer en volg je bankroll")
+    ),
+
+    React.createElement("div",{style:{display:"grid",gridTemplateColumns:"repeat(3,1fr)",gap:10,marginBottom:20}},
+      React.createElement(KPICard,{label:"Startbankroll",value:fmtC(br.starting||0),sub:editingStart?"bewerken...":"",icon:"🏦",color:C.text}),
+      React.createElement(KPICard,{label:"Huidige bankroll",value:fmtC(summary.current),icon:"💰",color:summary.current>=(br.starting||0)?C.green:C.red}),
+      React.createElement(KPICard,{label:"Groei",value:(summary.growth>=0?"+":"")+fmtP(summary.growth),icon:"📈",color:summary.growth>=0?C.green:C.red}),
+      React.createElement(KPICard,{label:"Totaal gestort",value:fmtC(summary.deposits),icon:"⬇️",color:C.text}),
+      React.createElement(KPICard,{label:"Totaal opgenomen",value:fmtC(summary.withdrawals),icon:"⬆️",color:C.text}),
+      React.createElement(KPICard,{label:"Winst uit weddenschappen",value:(summary.betsProfit>=0?"+":"")+fmtC(summary.betsProfit),icon:"🎯",color:summary.betsProfit>=0?C.green:C.red})
+    ),
+
+    chartData.length>1&&React.createElement(Card,{style:{marginBottom:16}},
+      React.createElement("p",{style:{margin:"0 0 14px",fontSize:11,color:C.text3,fontWeight:700,textTransform:"uppercase",letterSpacing:"0.06em"}},"Bankroll verloop"),
+      React.createElement(ResponsiveContainer,{width:"100%",height:200},
+        React.createElement(AreaChart,{data:chartData},
+          React.createElement("defs",null,
+            React.createElement("linearGradient",{id:"brGr",x1:"0",y1:"0",x2:"0",y2:"1"},
+              React.createElement("stop",{offset:"5%",stopColor:C.green,stopOpacity:.25}),
+              React.createElement("stop",{offset:"95%",stopColor:C.green,stopOpacity:0})
+            )
+          ),
+          React.createElement(CartesianGrid,{strokeDasharray:"3 3",stroke:C.border}),
+          React.createElement(XAxis,{dataKey:"date",tick:{fontSize:10,fill:C.text3}}),
+          React.createElement(YAxis,{tick:{fontSize:10,fill:C.text3},tickFormatter:v=>"€"+v}),
+          React.createElement(Tooltip,{...TT,formatter:v=>"€"+fmt(v)}),
+          React.createElement(Area,{type:"monotone",dataKey:"balance",stroke:C.green,strokeWidth:2,fill:"url(#brGr)",dot:false})
+        )
+      )
+    ),
+
+    React.createElement("div",{style:{display:"grid",gridTemplateColumns:"1fr 1fr",gap:14}},
+      React.createElement(Card,null,
+        React.createElement("p",{style:{margin:"0 0 14px",fontSize:11,color:C.text3,fontWeight:700,textTransform:"uppercase",letterSpacing:"0.06em"}},"Startbankroll instellen"),
+        editingStart
+          ?React.createElement("div",null,
+            React.createElement(Inp,{label:"Startbankroll (€)",type:"number",value:newStart,onChange:e=>setNewStart(e.target.value),placeholder:"500.00"}),
+            React.createElement("div",{style:{display:"flex",gap:8}},
+              React.createElement(Btn,{variant:"primary",onClick:()=>{setStarting(newStart);setEditingStart(false)}},"Opslaan"),
+              React.createElement(Btn,{onClick:()=>setEditingStart(false)},"Annuleren")
+            )
+          )
+          :React.createElement("div",null,
+            React.createElement("p",{style:{fontSize:22,fontWeight:700,marginBottom:12}},fmtC(br.starting||0)),
+            React.createElement(Btn,{variant:"subtle",onClick:()=>{setNewStart(br.starting||"");setEditingStart(true)}},"✏  Bewerken")
+          )
+      ),
+      React.createElement(Card,null,
+        React.createElement("p",{style:{margin:"0 0 14px",fontSize:11,color:C.text3,fontWeight:700,textTransform:"uppercase",letterSpacing:"0.06em"}},"Transactie toevoegen"),
+        React.createElement("div",{style:{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8}},
+          React.createElement(SelEl,{label:"Type",value:type,onChange:e=>setType(e.target.value)},
+            React.createElement("option",null,"Storting"),React.createElement("option",null,"Opname")
+          ),
+          React.createElement(Inp,{label:"Bedrag (€)",type:"number",value:amount,onChange:e=>setAmount(e.target.value),placeholder:"100.00"})
+        ),
+        React.createElement(Inp,{label:"Omschrijving",value:note,onChange:e=>setNote(e.target.value),placeholder:"Optionele notitie"}),
+        React.createElement(Btn,{variant:"primary",full:true,onClick:()=>{if(amount){addTx({type,amount:parseFloat(amount),note});setAmount("");setNote("");}}},"Toevoegen")
+      )
+    ),
+
+    br.transactions.length>0&&React.createElement(Card,{style:{marginTop:14}},
+      React.createElement("p",{style:{margin:"0 0 14px",fontSize:11,color:C.text3,fontWeight:700,textTransform:"uppercase",letterSpacing:"0.06em"}},"Transacties"),
+      React.createElement("div",{style:{overflowX:"auto"}},
+        React.createElement("table",{style:{width:"100%",borderCollapse:"collapse",fontSize:12}},
+          React.createElement("thead",null,
+            React.createElement("tr",{style:{borderBottom:"1px solid "+C.border}},
+              ["Datum","Type","Bedrag","Omschrijving",""].map(h=>React.createElement("th",{key:h,style:{padding:"5px 8px",textAlign:"left",color:C.text3,fontWeight:600,textTransform:"uppercase",fontSize:10,letterSpacing:"0.05em"}},h))
+            )
+          ),
+          React.createElement("tbody",null,
+            [...br.transactions].sort((a,b)=>b.date.localeCompare(a.date)).map(t=>
+              React.createElement("tr",{key:t.id,style:{borderBottom:"1px solid "+C.border+"66"}},
+                React.createElement("td",{style:{padding:"8px 8px",color:C.text3}},t.date),
+                React.createElement("td",{style:{padding:"8px 8px"}},React.createElement(Badge,{color:t.type==="Storting"?C.green:C.red},t.type)),
+                React.createElement("td",{style:{padding:"8px 8px",fontWeight:700,color:t.type==="Storting"?C.green:C.red}},(t.type==="Storting"?"+":"-")+fmtC(t.amount)),
+                React.createElement("td",{style:{padding:"8px 8px",color:C.text2}},t.note||"—"),
+                React.createElement("td",{style:{padding:"8px 8px"}},React.createElement(Btn,{small:true,variant:"ghost",onClick:()=>deleteTx(t.id)},"🗑"))
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+// ─── Settings (Export/Import/Bookmakers) ─────────────────────────────────────
+function Settings({bets,importBets,bookmakers}){
+  const [msg,setMsg]=useState("");
+  const [newBM,setNewBM]=useState("");
+  const fileRef=useRef(null);
+
+  function notify(m){setMsg(m);setTimeout(()=>setMsg(""),3500)}
+
+  function exportJSON(){
+    const data=JSON.stringify(bets,null,2);
+    const blob=new Blob([data],{type:"application/json"});
+    const url=URL.createObjectURL(blob);
+    const a=document.createElement("a");a.href=url;a.download="bettracker_export_"+new Date().toISOString().slice(0,10)+".json";a.click();
+    notify("✅ JSON export gedownload");
+  }
+
+  function exportCSV(){
+    const header=["id","date","bookmaker","stake","stakeType","betType","totalOdds","status","cashOutAmount","reason","notes","profit","selections"];
+    const rows=bets.map(b=>[
+      b.id,b.date,b.bookmaker,b.stake,b.stakeType,b.betType,b.totalOdds,b.status,b.cashOutAmount||"",b.reason||"",
+      (b.notes||"").replace(/,/g,";"),(calcProfit(b)).toFixed(2),
+      (b.selections||[]).map(s=>s.sport+":"+s.competition+":"+s.event+":"+s.market+":"+s.odds).join("|")
+    ]);
+    const csv=[header,...rows].map(r=>r.map(v=>'"'+(v||"").toString().replace(/"/g,'""')+'"').join(",")).join("\n");
+    const blob=new Blob([csv],{type:"text/csv"});
+    const url=URL.createObjectURL(blob);
+    const a=document.createElement("a");a.href=url;a.download="bettracker_export_"+new Date().toISOString().slice(0,10)+".csv";a.click();
+    notify("✅ CSV export gedownload");
+  }
+
+  function handleImport(e){
+    const file=e.target.files[0];if(!file)return;
+    const reader=new FileReader();
+    reader.onload=ev=>{
+      try{
+        let data;
+        if(file.name.endsWith(".json")){
+          data=JSON.parse(ev.target.result);
+          if(!Array.isArray(data))throw new Error("Ongeldig formaat");
+        } else {
+          // CSV import
+          const lines=ev.target.result.split("\n").filter(Boolean);
+          const header=lines[0].split(",").map(h=>h.replace(/"/g,"").trim());
+          data=lines.slice(1).map(line=>{
+            const vals=line.match(/(".*?"|[^,]+)/g)||[];
+            const row={};header.forEach((h,i)=>{row[h]=(vals[i]||"").replace(/^"|"$/g,"").replace(/""/g,'"')});
+            return{...row,selections:(row.selections||"").split("|").filter(Boolean).map(s=>{const[sport,competition,event,market,odds]=s.split(":");return{id:gid(),sport,competition,event,market,odds}})};
+          });
+        }
+        importBets(data);
+        notify("✅ "+data.length+" weddenschappen geïmporteerd");
+      }catch(err){notify("❌ Import mislukt: "+err.message)}
+    };
+    reader.readAsText(file);
+    e.target.value="";
+  }
+
+  return React.createElement("div",{className:"fade-in"},
+    React.createElement("div",{style:{marginBottom:24}},
+      React.createElement("h1",{style:{margin:0,fontSize:22,fontWeight:800,letterSpacing:"-0.5px"}},"Instellingen"),
+      React.createElement("p",{style:{margin:"4px 0 0",fontSize:13,color:C.text3}},"Export, import en beheer")
+    ),
+    msg&&React.createElement("div",{style:{background:msg.startsWith("✅")?C.green+"22":C.red+"22",border:"1px solid "+(msg.startsWith("✅")?C.green:C.red)+"44",borderRadius:10,padding:"10px 14px",marginBottom:16,fontSize:13,color:msg.startsWith("✅")?C.green:C.red}},msg),
+
+    React.createElement("div",{style:{display:"grid",gridTemplateColumns:"1fr 1fr",gap:14,marginBottom:14}},
+      React.createElement(Card,null,
+        React.createElement("p",{style:{margin:"0 0 14px",fontSize:11,color:C.text3,fontWeight:700,textTransform:"uppercase",letterSpacing:"0.06em"}},"📤 Exporteren"),
+        React.createElement("p",{style:{fontSize:13,color:C.text2,marginBottom:14}},"Download al je weddenschappen als backup of voor gebruik in andere tools."),
+        React.createElement("div",{style:{display:"flex",flexDirection:"column",gap:8}},
+          React.createElement(Btn,{variant:"primary",full:true,onClick:exportJSON,icon:"{}"}," Exporteren als JSON"),
+          React.createElement(Btn,{variant:"subtle",full:true,onClick:exportCSV,icon:"⊞"}," Exporteren als CSV (Excel)")
+        )
+      ),
+      React.createElement(Card,null,
+        React.createElement("p",{style:{margin:"0 0 14px",fontSize:11,color:C.text3,fontWeight:700,textTransform:"uppercase",letterSpacing:"0.06em"}},"📥 Importeren"),
+        React.createElement("p",{style:{fontSize:13,color:C.text2,marginBottom:14}},"Importeer een eerder geëxporteerd JSON- of CSV-bestand."),
+        React.createElement("input",{type:"file",accept:".json,.csv",ref:fileRef,onChange:handleImport,style:{display:"none"}}),
+        React.createElement(Btn,{variant:"subtle",full:true,onClick:()=>fileRef.current?.click(),icon:"📁"},"  Bestand kiezen & importeren"),
+        React.createElement("p",{style:{fontSize:11,color:C.text3,marginTop:8}},"⚠️ Importeren overschrijft alle huidige data")
+      )
+    ),
+
+    React.createElement(Card,null,
+      React.createElement("p",{style:{margin:"0 0 14px",fontSize:11,color:C.text3,fontWeight:700,textTransform:"uppercase",letterSpacing:"0.06em"}},"🏦 Eigen bookmakers"),
+      React.createElement("p",{style:{fontSize:13,color:C.text2,marginBottom:14}},"Voeg je eigen bookmakers toe naast de standaard lijst."),
+      React.createElement("div",{style:{display:"flex",gap:8,marginBottom:14}},
+        React.createElement("input",{value:newBM,onChange:e=>setNewBM(e.target.value),placeholder:"Naam van bookmaker...",onKeyDown:e=>{if(e.key==="Enter"&&newBM){bookmakers.add(newBM);setNewBM("")}},style:{background:C.bg2,border:"1px solid "+C.border2,borderRadius:8,color:C.text,fontSize:13,padding:"8px 11px",flex:1,outline:"none"}}),
+        React.createElement(Btn,{variant:"primary",onClick:()=>{if(newBM){bookmakers.add(newBM);setNewBM("")}}},"Toevoegen")
+      ),
+      bookmakers.custom.length===0
+        ?React.createElement("p",{style:{fontSize:13,color:C.text3}},"Nog geen eigen bookmakers toegevoegd.")
+        :React.createElement("div",{style:{display:"flex",flexWrap:"wrap",gap:8}},
+          bookmakers.custom.map(b=>React.createElement("div",{key:b,style:{display:"flex",alignItems:"center",gap:6,background:C.bg3,borderRadius:8,padding:"5px 10px",border:"1px solid "+C.border}},
+            React.createElement("span",{style:{fontSize:13}},b),
+            React.createElement("button",{onClick:()=>bookmakers.remove(b),style:{background:"none",border:"none",color:C.red,cursor:"pointer",fontSize:13,lineHeight:1,padding:0,opacity:.7}},"✕")
+          ))
+        )
+    )
+  );
+}
+
+// ─── Add Bet Page ─────────────────────────────────────────────────────────────
+function AddBetPage({onSave,bookmakers}){
+  const [saved,setSaved]=useState(false);
+  const [key,setKey]=useState(0);
+  return React.createElement("div",{className:"fade-in",style:{maxWidth:680}},
+    React.createElement("div",{style:{marginBottom:20}},
+      React.createElement("h1",{style:{margin:0,fontSize:22,fontWeight:800,letterSpacing:"-0.5px"}},"Weddenschap toevoegen"),
+      React.createElement("p",{style:{margin:"4px 0 0",fontSize:13,color:C.text3}},"Vul de details in van je nieuwe weddenschap")
+    ),
+    saved&&React.createElement("div",{style:{background:C.green+"22",border:"1px solid "+C.green+"44",borderRadius:10,padding:"10px 14px",marginBottom:14,fontSize:13,color:C.green,display:"flex",alignItems:"center",gap:8}},"✓  Weddenschap succesvol opgeslagen"),
+    React.createElement(Card,null,
+      React.createElement(AddBetForm,{key,bookmakers,onSave:bet=>{onSave(bet);setSaved(true);setKey(k=>k+1);setTimeout(()=>setSaved(false),3000)}})
+    )
+  );
+}
+
+// ─── Main App ─────────────────────────────────────────────────────────────────
+const NAV=[
+  {k:"dashboard",l:"Dashboard",i:"🏠"},
+  {k:"add",l:"Toevoegen",i:"＋"},
+  {k:"open",l:"Open",i:"⏳"},
+  {k:"history",l:"Geschiedenis",i:"📋"},
+  {k:"analytics",l:"Analyse",i:"📊"},
+  {k:"insights",l:"Inzichten",i:"💡"},
+  {k:"bankroll",l:"Bankroll",i:"💰"},
+  {k:"settings",l:"Instellingen",i:"⚙️"},
+];
+
+function App(){
+  const {bets,addBet,updateBet,deleteBet,importBets}=useBets();
+  const {br,setStarting,addTx,deleteTx}=useBankroll();
+  const bookmakers=useBookmakers();
+  const [page,setPage]=useState("dashboard");
+  const [showAdd,setShowAdd]=useState(false);
+  const [duplicating,setDuplicating]=useState(null);
+
+  const openCount=bets.filter(b=>b.status==="Open").length;
+
+  function handleResolve(id,status,co){updateBet(id,{status,...(co?{cashOutAmount:co}:{})});}
+  function handleEdit(updated){updateBet(updated.id,updated);}
+  function handleDuplicate(bet){
+    setDuplicating({...bet,id:undefined,date:new Date().toISOString().split("T")[0],status:"Open",cashOutAmount:""});
+  }
+
+  return React.createElement("div",{style:{display:"flex",minHeight:"100vh",background:C.bg}},
+    // Sidebar
+    React.createElement("nav",{style:{width:210,background:C.bg1,borderRight:"1px solid "+C.border,padding:"1.25rem 0.75rem",display:"flex",flexDirection:"column",gap:2,flexShrink:0,position:"sticky",top:0,height:"100vh",overflowY:"auto"}},
+      React.createElement("div",{style:{display:"flex",alignItems:"center",gap:10,marginBottom:32,padding:"0 8px"}},
+        React.createElement("div",{style:{width:32,height:32,borderRadius:9,background:"linear-gradient(135deg,#6366f1,#8b5cf6)",display:"flex",alignItems:"center",justifyContent:"center",fontSize:17,boxShadow:"0 4px 12px #6366f144"}},"🎯"),
+        React.createElement("div",null,
+          React.createElement("div",{style:{fontWeight:800,fontSize:15,letterSpacing:"-0.3px"}},"BetTracker"),
+          React.createElement("div",{style:{fontSize:10,color:C.text3,fontWeight:500,letterSpacing:"0.04em"}},"Persoonlijk")
+        )
+      ),
+      NAV.map(item=>React.createElement("button",{key:item.k,onClick:()=>setPage(item.k),style:{display:"flex",alignItems:"center",gap:9,width:"100%",padding:"8px 10px",borderRadius:9,border:"none",cursor:"pointer",fontSize:13,fontWeight:page===item.k?700:400,background:page===item.k?C.accentDim:"transparent",color:page===item.k?"#818cf8":C.text3,marginBottom:1,transition:"all .1s",textAlign:"left",letterSpacing:"0.01em"}},
+        React.createElement("span",{style:{fontSize:14,width:18,textAlign:"center"}},item.i),
+        item.l,
+        item.k==="open"&&openCount>0&&React.createElement("span",{style:{marginLeft:"auto",background:C.accent,color:"#fff",borderRadius:20,fontSize:10,padding:"1px 6px",fontWeight:700,lineHeight:1.5}},openCount)
+      )),
+      React.createElement("div",{style:{flex:1}}),
+      React.createElement("div",{style:{padding:"10px 8px",borderTop:"1px solid "+C.border,marginTop:8}},
+        React.createElement("p",{style:{fontSize:10,color:C.text3,margin:0,lineHeight:1.6}},"Data opgeslagen in browser"),
+        React.createElement("p",{style:{fontSize:10,color:C.text3,margin:0}},"v2.0 — Alle data lokaal")
+      )
+    ),
+
+    // Main content
+    React.createElement("main",{style:{flex:1,padding:"2rem 2rem 3rem",overflowY:"auto",minWidth:0}},
+      page==="dashboard"&&React.createElement(Dashboard,{bets,onAdd:()=>setPage("add")}),
+      page==="add"&&React.createElement(AddBetPage,{onSave:addBet,bookmakers:bookmakers.all}),
+      page==="open"&&React.createElement(OpenBets,{bets,onResolve:handleResolve,onDelete:deleteBet}),
+      page==="history"&&React.createElement(History,{bets,onDelete:deleteBet,onEdit:handleEdit,onDuplicate:handleDuplicate,bookmakers:bookmakers.all}),
+      page==="analytics"&&React.createElement(Analytics,{bets}),
+      page==="insights"&&React.createElement(Insights,{bets}),
+      page==="bankroll"&&React.createElement(Bankroll,{br,setStarting,addTx,deleteTx,bets}),
+      page==="settings"&&React.createElement(Settings,{bets,importBets,bookmakers})
+    ),
+
+    // Duplicate modal
+    duplicating&&React.createElement(Modal,{title:"Weddenschap dupliceren",onClose:()=>setDuplicating(null),wide:true},
+      React.createElement(AddBetForm,{initial:duplicating,bookmakers:bookmakers.all,
+        onSave:bet=>{addBet(bet);setDuplicating(null);},
+        onCancel:()=>setDuplicating(null)})
+    )
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+</script>
+</body>
+</html>
